@@ -418,14 +418,15 @@ def _candidatos_arte(doc) -> list[dict]:
     estrutura = list(_estrutura_visivel(doc))
     textos = getattr(doc, "textos_por_objeto", lambda: ())() or ()
     folhas = _folhas_de_marcacao(doc, estrutura, textos)
-    tipos_limite = {"bitmap", "retangulo", "curva", "desconhecido"}
+    # Elipse solta também é peça (bolas de adesivo desenhadas com a ferramenta Elipse: caso "caixa circo", 27/11/2026).
+    tipos_limite = {"bitmap", "retangulo", "curva", "elipse", "desconhecido"}
     limites = [
         objeto for objeto in estrutura
         if objeto.tipo == "obj" and not objeto.ancestrais and objeto.caixa is not None
         and objeto.tipo_objeto in tipos_limite and not any(objeto is folha for folha in folhas)
     ]
     externos = []
-    prioridade = {"retangulo": 4, "desconhecido": 4, "bitmap": 3, "curva": 2}
+    prioridade = {"retangulo": 4, "desconhecido": 4, "bitmap": 3, "curva": 2, "elipse": 2}
     for objeto in limites:
         # Curvas abertas costumam ser colchetes, linhas de agrupamento ou corte;
         # não delimitam por si só a área fechada de um produto.
