@@ -373,38 +373,64 @@ def preparar_pasta(cdr: Path, base: Path = PASTA_TRABALHO) -> tuple[Path, Path]:
 
 
 def exportar_pedido(cdr: Path, so_plano: bool = False, base: Path = PASTA_TRABALHO,
-                    email: Path | None = None) -> dict:
+                    email: Path | None = None, real: bool = False, cliente_id: int | None = None,
+                    apelido: str = "", origem: dict | None = None, ao_mudar=None) -> dict:
+    """Modo real (26/11/2026, autorizado pelo Pedro): cria o pedido pelo Portal Tools (PonteCriarPedido:
+    salva a CÓPIA do arquivo do cliente como "<código> - <cliente>.cdr" na pasta do dia) e exporta cada item
+    pela exportação oficial (PonteExportar: JPG na pré-impressão + item previsto). O arquivo do cliente nunca
+    é alterado. Quem confere é o operador: errado, apaga o JPG e exporta à mão.
+    ``origem``: de onde veio o arquivo (conversa/mensagem do WhatsApp), gravado no relatório para medir depois."""
+    avisar = ao_mudar or (lambda *a, **k: None)
+    if real and not cliente_id:
+        raise ValueError("modo real precisa do cliente do Portal Flow (cliente_id)")
     pasta, copia = preparar_pasta(cdr, base)
+    avisar("analisando", "Analisando o arquivo…")
     resultado, candidatos = analisar(copia)
     passos = plano(resultado, candidatos)
     texto_email = texto_do_email(cdr, email)
     aplicar_email(passos, texto_email)
     grades = plano_de_grades(passos)
     relatorio = {"arquivo": str(cdr), "copia": str(copia), "inicio": datetime.now().isoformat(timespec="seconds"),
-                 "modo": "so_plano" if so_plano else "simulacao", "email": texto_email, "itens": passos,
-                 "grades": grades}
+                 "modo": "so_plano" if so_plano else "real" if real else "simulacao", "email": texto_email,
+                 "itens": passos, "grades": grades, "origem": origem or {}, "cliente_id": cliente_id, "pedido": None}
     (pasta / "analise.json").write_text(json.dumps(resultado, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
-    if not so_plano:
-        corel = Corel()
-        corel.abrir(copia)
-        formas = corel.formas()
-        caixas = [p["caixa_cm"] for p in passos if p["caixa_cm"]]
-        deslocamento = calibrar_deslocamento(formas, caixas, corel.tamanho_pagina_cm())
-        for passo in passos:
-            _exportar_item(corel, formas, deslocamento, passo)
-    relatorio["fim"] = datetime.now().isoformat(timespec="seconds")
-    (pasta / "relatorio.json").write_text(json.dumps(relatorio, ensure_ascii=False, indent=2), encoding="utf-8")
-    relatorio["pasta"] = str(pasta)
+    try:
+        if not so_plano:
+            avisar("abrindo", "Abrindo a cópia no Corel…")
+            corel = Corel()
+            corel.abrir(copia)
+            formas = corel.formas()
+            caixas = [p["caixa_cm"] for p in passos if p["caixa_cm"]]
+            deslocamento = calibrar_deslocamento(formas, caixas, corel.tamanho_pagina_cm())
+            if real:
+                avisar("pedido", "Criando o pedido no Portal Tools…")
+                r = corel.macro("PonteCriarPedido", str(int(cliente_id)), apelido or "")
+                if r[0] != "OK":
+                    raise RuntimeError(f"o Portal Tools não criou o pedido: {r[1] if len(r) > 1 else r}")
+                r += [""] * (4 - len(r))
+                relatorio["pedido"] = {"codigo": r[1], "cdr": r[2], "aviso": r[3]}
+            for n, passo in enumerate(passos, 1):
+                avisar("exportando", f"Exportando item {n} de {len(passos)}…")
+                _exportar_item(corel, formas, deslocamento, passo, real=real)
+    finally:
+        relatorio["fim"] = datetime.now().isoformat(timespec="seconds")
+        (pasta / "relatorio.json").write_text(json.dumps(relatorio, ensure_ascii=False, indent=2), encoding="utf-8")
+        relatorio["pasta"] = str(pasta)
     return relatorio
 
 
-def _exportar_item(corel: Corel, formas: list[dict], deslocamento: tuple[float, float], passo: dict) -> None:
+def _exportar_item(corel: Corel, formas: list[dict], deslocamento: tuple[float, float], passo: dict,
+                   real: bool = False) -> None:
     if passo.get("grade"):
         # Não exporta peça por peça: vai montado na grade (montagem no Corel é a próxima etapa).
         passo.update(estado="grade", motivo=f'vai na grade {passo["grade"]} (montagem no Corel ainda não feita)')
         return
     if not passo["exportacoes"]:
         passo.update(estado="conferir", motivo=passo["motivo_sem_exportar"])
+        return
+    if not passo.get("material"):
+        # Sem material o Portal Tools recusa: melhor dizer o porquê do que mostrar o erro da tradução.
+        passo.update(estado="conferir", motivo="o arquivo não diz o material: exportar à mão")
         return
     traducao = corel.macro("PonteTraduzir", passo["material"] or "", passo["acabamento"])
     traducao += [""] * (5 - len(traducao))
@@ -419,8 +445,8 @@ def _exportar_item(corel: Corel, formas: list[dict], deslocamento: tuple[float, 
         if not pecas or corel.selecionar([f["id"] for f in pecas]) == 0:
             erros.append("não achei a peça no Corel")
             continue
-        resposta = corel.macro("PonteSimular", traducao[1], traducao[2], exportacao["quantidade"],
-                               traducao[3], BORDA_LONA_MM, exportacao["dpi"])
+        resposta = corel.macro("PonteExportar" if real else "PonteSimular", traducao[1], traducao[2],
+                               exportacao["quantidade"], traducao[3], BORDA_LONA_MM, exportacao["dpi"])
         if resposta[0] == "OK":
             exportacao["arquivo"] = resposta[1] if len(resposta) > 1 else ""
             exportacao["cor"] = resposta[3] if len(resposta) > 3 else ""
@@ -437,8 +463,28 @@ def main(argumentos: list[str]) -> int:
     parser.add_argument("--so-plano", action="store_true", help="só analisa e mostra o plano; não usa o Corel")
     parser.add_argument("--email", type=Path, help="texto do e-mail (.txt); sem isso, procura <nome do cdr>.txt "
                                                    "ou email.txt na pasta do CDR")
+    parser.add_argument("--real", action="store_true", help="cria o pedido e exporta de verdade pelo Portal Tools")
+    parser.add_argument("--cliente-id", type=int, help="id do cliente no Portal Flow (obrigatório com --real)")
+    parser.add_argument("--apelido", default="", help="apelido do cliente (o Portal Flow confirma)")
+    parser.add_argument("--origem", default="", help="JSON com a origem do arquivo (chat_id, msg_id)")
+    parser.add_argument("--estado", type=Path, help="arquivo JSON de andamento (o painel mostra)")
     args = parser.parse_args(argumentos)
-    relatorio = exportar_pedido(args.cdr, so_plano=args.so_plano, email=args.email)
+
+    def ao_mudar(etapa, mensagem, **extra):
+        if args.estado:
+            dados = {"etapa": etapa, "mensagem": mensagem, "atualizado_em": datetime.now().timestamp(), **extra}
+            tmp = args.estado.with_suffix(".tmp")
+            tmp.write_text(json.dumps(dados, ensure_ascii=False, default=str), encoding="utf-8")
+            os.replace(tmp, args.estado)
+
+    try:
+        relatorio = exportar_pedido(args.cdr, so_plano=args.so_plano, email=args.email, real=args.real,
+                                    cliente_id=args.cliente_id, apelido=args.apelido,
+                                    origem=json.loads(args.origem) if args.origem else None, ao_mudar=ao_mudar)
+    except Exception as e:  # noqa: BLE001 — a janela precisa ver o motivo
+        ao_mudar("erro", str(e))
+        raise
+    ao_mudar("ok", "Pronto", relatorio=relatorio)
     if relatorio["email"]:
         print("Texto do e-mail lido junto com o pedido.\n")
     for passo in relatorio["itens"]:
